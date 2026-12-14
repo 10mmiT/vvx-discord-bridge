@@ -1,0 +1,24 @@
+# Wired port eno1: dedicated link to the Polycom VVX 201 (see ~/.local/bin/vvx-bridge).
+# This PC is 192.168.50.1 and hands the phone a fixed address over DHCP.
+[Match]
+Name=eno1
+
+[Link]
+RequiredForOnline=no
+
+[Network]
+Address=192.168.50.1/24
+DHCPServer=yes
+ConfigureWithoutCarrier=yes
+LinkLocalAddressing=ipv6
+
+[DHCPServer]
+PoolOffset=100
+PoolSize=50
+EmitDNS=no
+EmitRouter=no
+
+[DHCPServerStaticLease]
+# The placeholder below is filled in by install.sh --network from $VVX_PHONE_MAC
+MACAddress=@PHONE_MAC@
+Address=192.168.50.136

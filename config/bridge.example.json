@@ -1,0 +1,17 @@
+{
+  "phone": "sip:192.168.50.136",
+  "contacts": {
+    "101": {
+      "name": "A friend",
+      "dm": "<DM channel id>"
+    },
+    "200": {
+      "name": "A server voice channel",
+      "channel": "<voice channel id>"
+    }
+  },
+  "ring_channels": [],
+  "join_on_pickup": null,
+  "call_on_pickup": null,
+  "call_shortcut": "CTRL, ae"
+}

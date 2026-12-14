@@ -1,0 +1,12 @@
+[Unit]
+Description=Polycom VVX 201 handset as a Discord headset (baresip + Discord RPC)
+After=pipewire-pulse.service
+Wants=pipewire-pulse.service
+
+[Service]
+ExecStart=%h/.local/bin/vvx-bridge
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,11 @@
+# Discord app secret and OAuth token: never commit
+discord.json
+discord-token.json
+config/discord*.json
+
+__pycache__/
+*.pcap
+
+# Real contacts (names, Discord IDs) stay local: the repo has bridge.example.json
+config/bridge.json
+bridge.json

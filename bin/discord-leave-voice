@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Leave the current Discord voice channel/call through Discord's local RPC socket.
+
+Needs a Discord application of your own (https://discord.com/developers/applications)
+with the redirect URI http://localhost added under OAuth2. Its client ID and secret go in
+~/.config/vvx-bridge/discord.json:
+
+    {"client_id": "...", "client_secret": "..."}
+
+Run once with --setup: Discord pops up an "Authorize" prompt in the client; accept it.
+The resulting token is kept in ~/.config/vvx-bridge/discord-token.json and refreshed
+automatically. After that, running without arguments leaves voice, no prompt.
+"""
+import json
+import os
+import socket
+import struct
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+CONF_DIR = os.path.expanduser("~/.config/vvx-bridge")
+APP_FILE = os.path.join(CONF_DIR, "discord.json")
+TOKEN_FILE = os.path.join(CONF_DIR, "discord-token.json")
+REDIRECT_URI = "http://localhost"
+TOKEN_URL = "https://discord.com/api/oauth2/token"
+SCOPES = ["rpc", "rpc.voice.read", "rpc.voice.write"]
+
+OP_HANDSHAKE, OP_FRAME = 0, 1
+
+
+class RPCError(Exception):
+    pass
+
+
+class IPC:
+    def __init__(self, client_id):
+        base = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+        dirs = [base, os.path.join(base, "app/com.discordapp.Discord"),
+                os.path.join(base, "snap.discord")]
+        for d in dirs:
+            for i in range(10):
+                path = os.path.join(d, f"discord-ipc-{i}")
+                if not os.path.exists(path):
+                    continue
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.settimeout(10)
+                try:
+                    s.connect(path)
+                except OSError:
+                    s.close()
+                    continue
+                self.sock = s
+                self.events = []  # DISPATCH events that arrived while awaiting a reply
+                self.send(OP_HANDSHAKE, {"v": 1, "client_id": client_id})
+                ready = self.recv()
+                if ready.get("evt") != "READY":
+                    raise RPCError(f"handshake failed: {ready}")
+                return
+        raise RPCError("Discord is not running (no IPC socket found)")
+
+    def send(self, op, payload):
+        data = json.dumps(payload).encode()
+        self.sock.sendall(struct.pack("<II", op, len(data)) + data)
+
+    def _read(self, n):
+        buf = b""
+        while len(buf) < n:
+            chunk = self.sock.recv(n - len(buf))
+            if not chunk:
+                raise RPCError("Discord closed the connection")
+            buf += chunk
+        return buf
+
+    def recv(self):
+        op, length = struct.unpack("<II", self._read(8))
+        payload = json.loads(self._read(length))
+        if op != OP_FRAME and op != OP_HANDSHAKE:
+            raise RPCError(f"Discord closed the connection: {payload}")
+        return payload
+
+    def command(self, cmd, args, timeout=10, evt=None):
+        nonce = str(uuid.uuid4())
+        frame = {"cmd": cmd, "args": args, "nonce": nonce}
+        if evt:
+            frame["evt"] = evt
+        self.send(OP_FRAME, frame)
+        self.sock.settimeout(timeout)
+        while True:
+            msg = self.recv()
+            if msg.get("nonce") != nonce:
+                if msg.get("cmd") == "DISPATCH":
+                    self.events.append(msg)
+                continue
+            if msg.get("evt") == "ERROR":
+                raise RPCError(f"{cmd}: {msg['data'].get('message')}")
+            return msg.get("data")
+
+
+def load_json(path):
+    with open(path) as f:
+        return json.load(f)
+
+
+def save_token(tok):
+    tok["expires_at"] = time.time() + tok.get("expires_in", 0) - 60
+    fd = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(tok, f)
+    return tok
+
+
+def token_request(app, **fields):
+    data = urllib.parse.urlencode({
+        "client_id": app["client_id"],
+        "client_secret": app["client_secret"],
+        **fields,
+    }).encode()
+    req = urllib.request.Request(TOKEN_URL, data=data, headers={
+        "Content-Type": "application/x-www-form-urlencoded",
+        "User-Agent": "vvx-headset (local script, 1.0)",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return save_token(json.load(r))
+    except urllib.error.HTTPError as e:
+        raise RPCError(f"token request failed: {e.code} {e.read().decode(errors='replace')}")
+
+
+def authorize(ipc, app):
+    print("Accept the Authorize prompt that Discord shows now...", file=sys.stderr)
+    data = ipc.command("AUTHORIZE",
+                       {"client_id": app["client_id"], "scopes": SCOPES}, timeout=120)
+    return token_request(app, grant_type="authorization_code",
+                         code=data["code"],
+                         redirect_uri=app.get("redirect_uri", REDIRECT_URI))
+
+
+def authenticate(ipc, app, interactive):
+    tok = None
+    if os.path.exists(TOKEN_FILE):
+        tok = load_json(TOKEN_FILE)
+        if time.time() >= tok.get("expires_at", 0):
+            try:
+                tok = token_request(app, grant_type="refresh_token",
+                                    refresh_token=tok["refresh_token"])
+            except RPCError:
+                tok = None
+    if tok:
+        try:
+            return ipc.command("AUTHENTICATE", {"access_token": tok["access_token"]})
+        except RPCError:
+            pass
+    if not interactive:
+        raise RPCError("not authorized yet: run discord-leave-voice --setup once")
+    tok = authorize(ipc, app)
+    return ipc.command("AUTHENTICATE", {"access_token": tok["access_token"]})
+
+
+def main():
+    setup = "--setup" in sys.argv[1:]
+    try:
+        app = load_json(APP_FILE)
+    except FileNotFoundError:
+        sys.exit(f"missing {APP_FILE} (see the top of this script)")
+    try:
+        ipc = IPC(app["client_id"])
+        authenticate(ipc, app, interactive=setup)
+        if setup:
+            print("Authorized. discord-leave-voice will now work without prompting.")
+            return
+        ipc.command("SELECT_VOICE_CHANNEL", {"channel_id": None, "force": True})
+        print("Left Discord voice.")
+    except (RPCError, OSError) as e:
+        sys.exit(f"discord-leave-voice: {e}")
+
+
+if __name__ == "__main__":
+    main()
